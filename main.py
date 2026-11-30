@@ -118,6 +118,45 @@ def handle_autostart(mode: str, config_path: Path) -> int:
     return 0
 
 
+def acquire_single_instance_lock() -> bool:
+    """单实例锁：只约束常驻 GUI。
+
+    开机时 SwitchScope 可能被两个来源同时拉起——
+    我们写的 LaunchAgent（Mac）/ 启动目录（Win），以及系统的「登录时恢复窗口」。
+    后来者拿不到锁就直接退出，保证后台永远只有一份实例。
+    """
+    base = user_config_path().parent
+    base.mkdir(parents=True, exist_ok=True)
+    lock_path = base / "single_instance.lock"
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            handle = ctypes.windll.kernel32.CreateMutexW(
+                None, False, "SwitchScope_SingleInstance"
+            )
+            if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+                return False
+            globals()["_mutex_handle"] = handle  # 进程存活期间一直持有
+            return True
+        import fcntl
+
+        fh = open(lock_path, "w")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()))
+        fh.flush()
+        globals()["_lock_file"] = fh  # 保活引用，进程退出时锁自动释放
+        return True
+    except Exception:  # pragma: no cover - 锁机制本身故障时宁多勿少
+        return True
+
+
 def main(argv: list[str] | None = None) -> int:
     # Windows 控制台默认可能是 cp936/cp1252，直接输出中文会抛 UnicodeEncodeError
     for stream in (sys.stdout, sys.stderr):
@@ -192,6 +231,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"切换失败：{exc}")
             return 1
         print(message)
+        return 0
+
+    if not acquire_single_instance_lock():
+        log.info("已有实例在运行（自启与登录恢复同时拉起），本进程直接退出")
         return 0
 
     # 配置里没填地址时后台自动发现，不阻塞界面启动
